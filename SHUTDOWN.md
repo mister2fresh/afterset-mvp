@@ -26,7 +26,9 @@ cp afterset-backup-2026-04-27.sql ~/backups/
 
 Find your connection string at: Supabase Dashboard → Settings → Database → Connection string (URI).
 
-### Step 2 — Record pg_cron jobs (they'll be lost on downgrade)
+### Step 2 — Unschedule pg_cron jobs and clear their run history
+
+pg_cron, pg_net, and Vault all keep working on the Free plan — **downgrading does not stop the jobs.** Left running, they write a row to `cron.job_run_details` on every run, and Supabase never prunes that table. Incident on 2026-11-30: ~800K rows / 1.09 GB built up after the April downgrade, blowing past the Free plan's 500 MB database-size quota while app data was ~1 MB.
 
 These 4 jobs exist and will need to be re-registered on startup:
 
@@ -37,7 +39,23 @@ These 4 jobs exist and will need to be re-registered on startup:
 | `activate-scheduled-broadcasts` | `* * * * *` | Flips broadcasts from `scheduled` → `sending` when `scheduled_at` is reached | `20260325000000_broadcasts.sql` |
 | `purge-paused-emails` | `17 * * * *` | Deletes stale skip_reason rows (14d stale, 30d cap/locked/no_plan) | `20260414000000_paused_emails_auto_purge.sql` |
 
-Job 1 reads two secrets from **Supabase Vault** at runtime: `railway_api_url` and `batch_send_secret`. You'll need to re-insert those Vault secrets on startup (see Startup Step 2).
+Job 1 reads two secrets from **Supabase Vault** at runtime: `railway_api_url` and `batch_send_secret`. Vault survives the downgrade, but the Railway URL will change on startup (see Startup Step 2).
+
+Run in Supabase SQL Editor:
+
+```sql
+select cron.unschedule(jobname) from cron.job;   -- stop all jobs
+truncate cron.job_run_details;                     -- drop run history, frees disk immediately
+```
+
+Then verify **as a separate query** — the SQL Editor runs a paste as one transaction, and the truncated files aren't released until it commits, so a size check in the same run still shows the old size:
+
+```sql
+select 'db size' as item, pg_size_pretty(pg_database_size(current_database())) as value
+union all
+select 'jobs remaining', count(*)::text from cron.job;
+-- Expect ~15 MB and 0 jobs
+```
 
 ### Step 3 — Record current env vars
 
@@ -81,12 +99,11 @@ Railway doesn't have a "pause" — you delete the service.
 1. Go to Supabase Dashboard → Settings → Billing → downgrade to Free
 2. **What you keep:** all tables, data, auth users, RLS policies, functions, storage buckets
 3. **What you lose:**
-   - pg_cron — all 4 scheduled jobs stop immediately
-   - pg_net — HTTP calls from Postgres stop
-   - Supabase Vault — secrets become inaccessible (but the extension stays installed)
    - Dedicated compute — shared infra, slower queries
-4. **Auto-pause risk:** Free projects pause after **7 days of inactivity**. The database sleeps. It wakes on next connection but takes ~15s cold start. This is fine while paused — just be aware when you test things.
-5. You're limited to **2 active free projects** across your Supabase org
+   - Disk shrinks to a fixed 2 GB (no autoscale); the **500 MB database-size quota** applies org-wide, averaged over the billing period
+4. **What does NOT change:** pg_cron, pg_net, and Vault keep working. Jobs must be unscheduled manually (Step 2).
+5. **Auto-pause risk:** Free projects with too little user query activity over 7 days get paused (a warning email arrives ~1 week ahead). A paused project does **not** wake on connection — restore it via Dashboard → project → **Resume project**. Restore window is 1 year from pausing; after that it can't be restored from the dashboard, so keep the Step 1 backup.
+6. You're limited to **2 active free projects** across your Supabase org
 
 ### Step 7 — Telnyx (keep or release)
 
@@ -126,6 +143,7 @@ Complete in this order when resuming.
 ### Step 1 — Upgrade Supabase (Free → Pro)
 
 1. Supabase Dashboard → Settings → Billing → upgrade to Pro ($25/mo)
+   - If the project was auto-paused, click **Resume project** on it first (possible up to 1 year after pausing)
 2. Wait for the upgrade to complete (usually instant)
 3. Verify the project is unpaused and responsive:
    ```
@@ -134,12 +152,15 @@ Complete in this order when resuming.
 
 ### Step 2 — Re-register Vault secrets + pg_cron jobs
 
-The migrations already ran — the schema is intact. But Vault secrets and cron jobs need to be re-inserted since pg_cron/Vault were unavailable on Free.
+The migrations already ran — the schema is intact. The cron jobs were unscheduled at shutdown (Shutdown Step 2) and need to be re-registered. The Vault secrets were left in place, but they're replaced here so the values match the new deployment.
 
 Run this in Supabase SQL Editor (Dashboard → SQL Editor):
 
 ```sql
--- 1. Re-insert Vault secrets (use your actual values)
+-- 1. Replace Vault secrets (use your actual values)
+--    create_secret fails on a duplicate name, so clear any existing ones first
+DELETE FROM vault.secrets WHERE name IN ('railway_api_url', 'batch_send_secret');
+
 SELECT vault.create_secret(
   'https://[YOUR-RAILWAY-URL]',
   'railway_api_url',
@@ -220,11 +241,22 @@ SELECT cron.schedule(
   $$
 );
 
--- 3. Verify all jobs registered
+-- Prune pg_cron run history (daily at 00:00 UTC, keep 7 days)
+-- Not in any migration — added after the 2026-11-30 run-log quota incident.
+-- cron.job_run_details is never pruned by Supabase; without this it grows ~3,200 rows/day.
+SELECT cron.schedule(
+  'job-run-details-cleanup',
+  '0 0 * * *',
+  $$ DELETE FROM cron.job_run_details WHERE end_time < now() - interval '7 days' $$
+);
+
+-- 3. Verify all 5 jobs registered
 SELECT jobid, jobname, schedule, command FROM cron.job ORDER BY jobid;
 ```
 
-**Important:** Update the `batch_send_url` Vault secret with your new Railway URL after Step 3.
+**Important:** Update the `railway_api_url` Vault secret with your new Railway URL after Step 3 (see Step 4).
+
+**Follow-up:** add the `job-run-details-cleanup` job as a migration so a fresh environment gets it too.
 
 ### Step 3 — Deploy Railway API
 
@@ -339,8 +371,8 @@ Run through this checklist to verify everything is wired up:
 | Email send logs | Resend dashboard | Yes |
 | Source code | GitHub (`mister2fresh/afterset-mvp`) | Yes |
 | Env vars / secrets | **Your local backup** | Only if you saved them |
-| Vault secrets (`railway_api_url`, `batch_send_secret`) | Lost on downgrade | **Must re-create** |
-| pg_cron job registrations (4 jobs) | Lost on downgrade | **Must re-create** |
+| Vault secrets (`railway_api_url`, `batch_send_secret`) | Kept (Vault works on Free) | Replace on startup with new Railway URL |
+| pg_cron job registrations (4 jobs + run-log cleanup) | Unscheduled manually at shutdown | **Must re-create** |
 
 ---
 
